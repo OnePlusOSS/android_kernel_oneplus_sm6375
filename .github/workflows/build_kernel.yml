@@ -1,0 +1,105 @@
+name: Build SukiSU Nova + SUSFS (sm6375)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Exact branch name in your fork'
+        required: true
+        default: 'oneplus/sm6375_v_15.0.0_nord_ce3_lite_5g'
+      defconfig:
+        description: 'Defconfig path inside arch/arm64/configs/'
+        required: true
+        default: 'vendor/holi-qgki_defconfig'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git \
+            libelf-dev libssl-dev python3 python-is-python3 zip unzip cpio wget
+
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.kernel_branch }}
+          fetch-depth: 1
+
+      - name: Download AOSP Clang Toolchain
+        run: |
+          mkdir -p toolchain/clang
+          curl -LSs "https://googlesource.com" -o clang.tar.gz
+          tar -xzf clang.tar.gz -C toolchain/clang
+          rm -f clang.tar.gz
+
+      - name: Integrate SukiSU Nova (Builtin)
+        run: |
+          curl -LSs "https://githubusercontent.com" | bash -s builtin
+
+      - name: Download & Apply SUSFS 5.4 Patches
+        run: |
+          git clone --depth=1 -b kernel-5.4 https://gitlab.com susfs_repo
+          cp susfs_repo/kernel_patches/fs/* fs/
+          cp susfs_repo/kernel_patches/include/linux/* include/linux/
+          patch -p1 --fuzz=3 < susfs_repo/kernel_patches/50_add_susfs_in_kernel-5.4.patch || true
+          rm -rf susfs_repo
+
+      - name: Configure Defconfig Flags
+        run: |
+          DEFCONFIG_FILE="arch/arm64/configs/${{ github.event.inputs.defconfig }}"
+          cat << 'EOF' >> "$DEFCONFIG_FILE"
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KPM=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          EOF
+
+      - name: Compile Kernel
+        run: |
+          export PATH="$PWD/toolchain/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make -j$(nproc --all) O=out ARCH=arm64 \
+            CC=clang LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            ${{ github.event.inputs.defconfig }}
+
+          make -j$(nproc --all) O=out ARCH=arm64 \
+            CC=clang LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+
+      - name: Package AnyKernel3 Zip
+        run: |
+          git clone --depth=1 https://github.com AnyKernel3
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
+          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/g' AnyKernel3/anykernel.sh
+          cp out/arch/arm64/boot/Image AnyKernel3/
+          cp out/arch/arm64/boot/dtbo.img AnyKernel3/ || true
+          cd AnyKernel3
+          rm -rf .git
+          zip -r9 ../SukiSU-Nova-SUSFS-sm6375.zip *
+
+      - name: Upload Compiled Kernel Zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: SukiSU-Nova-SUSFS-sm6375
+          path: SukiSU-Nova-SUSFS-sm6375.zip
